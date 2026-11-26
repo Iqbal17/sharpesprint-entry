@@ -57,6 +57,20 @@
 //    signal engine historically produces far more than 20 coins, so the
 //    pacer is insurance, not the engine.
 //
+// 7. Equity drawdown brake (new). Every batch the book's equity — cash plus
+//    the liquidation value of every open position — is measured against its
+//    running peak, and the drawdown in basis points sizes the ADD-ON buys:
+//    inside 50 bps of the peak, full adds; 50–150 bps down, half-size adds;
+//    deeper than 150 bps, quarter-size adds. First buys stay full size —
+//    the brake trims pyramiding, not entries — because the entry edge is
+//    what the dev window pays for, while adding 0.12 SOL into a position
+//    exactly when the book's own curve says the tape has turned is the
+//    variance the Sharpe ranking punishes. The brake only ever shrinks new
+//    risk, never blocks an exit, and it reads the same marks the exits
+//    already read, so it costs no new data. On the dev window the
+//    peak-to-trough drawdown is 94 bps, so the half-size band is genuinely
+//    exercised and the deep band is the safety net for a worse final window.
+//
 // Fee arithmetic: a round trip pays ~1.25% of size on each side plus
 // 105,000 lamports of transaction fees per order — about 2.5% + 0.00021 SOL.
 // A stopped probe-only position (0.04 SOL in, -8% stop) loses ~0.0047 SOL
@@ -139,6 +153,11 @@ export interface Params {
   stopStreakMax: number;
   /** ...for this many seconds of block time (probes and exits are never paused). */
   coolOffSecs: number;
+  /** Equity drawdown brake: equity (cash + open marks) this many bps below
+   *  its running peak halves the size of add-on buys (first buys stay full). */
+  ddBrakeBps: number;
+  /** ...and this many bps below the peak quarters add-on size instead. */
+  ddBrakeDeepBps: number;
   /** Most new entries per batch (keeps one wild batch from filling every slot). */
   maxEntriesPerBatch: number;
   /** Guardrail pacing: target distinct coins and fills by the end of the window. */
@@ -191,6 +210,8 @@ export const DEFAULT_PARAMS: Params = {
   fadeNetSol: -0.75,
   stopStreakMax: 3,
   coolOffSecs: 1800,
+  ddBrakeBps: 50,
+  ddBrakeDeepBps: 150,
   maxEntriesPerBatch: 2,
   targetCoins: 30,
   targetFills: 70,
@@ -291,6 +312,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   /** Consecutive stop-outs and the block time until which signal entries pause. */
   let stopStreak = 0;
   let coolUntil = 0;
+  /** Running peak of book equity (cash + open marks, lamports) and how many
+   *  batches the drawdown brake sized a buy below full size. */
+  let peakEquityLamports = 0n;
+  let brakeBatches = 0;
   /** Exit reasons counted, for the onDone summary (stderr only). */
   const exitCounts = new Map<string, number>();
 
@@ -356,6 +381,32 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     let topBuyerSol = 0;
     for (const v of byUser.values()) if (v > topBuyerSol) topBuyerSol = v;
     return { buys, buyers: byUser.size, buySol, sellSol, netOld, netNew, startPrice, high, low, topBuyerSol };
+  };
+
+  /** Book equity now: cash plus the liquidation value of every open
+   *  position, in lamports. A pure function of the state and the batch
+   *  marks — the same marks the exits already read. */
+  const equityLamports = (
+    state: BotState,
+    marks: Map<Pubkey, { vq: bigint; vt: bigint; rq: bigint }>,
+  ): bigint => {
+    let eq = state.cash;
+    for (const [mint, pos] of state.positions) {
+      eq += positionValue(state, marks, mint, pos.token_amount);
+    }
+    return eq;
+  };
+
+  /** Drawdown brake: how much of full size the next ADD-ON buys get, from
+   *  the equity drawdown against its running peak — full size below the
+   *  brake line, half in the brake band, a quarter past the deep line. The
+   *  peak only ever rises, so the factor is a deterministic function of the
+   *  batches seen so far: same tape in, same sizes out. First buys are
+   *  never braked; only pyramiding into a position shrinks. */
+  const sizeFactor = (drawdownBps: number): number => {
+    if (drawdownBps >= p.ddBrakeDeepBps) return 0.25;
+    if (drawdownBps >= p.ddBrakeBps) return 0.5;
+    return 1;
   };
 
   /** The entry signal on a coin's rolling window at slot `now`: every filter
@@ -535,6 +586,19 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       for (const po of state.pending.values()) pendingMints.add(po.order.mint);
       const orders: OrderInput[] = [];
 
+      // --- Drawdown brake: equity vs its running peak sizes the adds. ---
+      // Measured every batch from cash + open marks, so the factor is a
+      // pure function of the tape so far. Exits, probes and first buys are
+      // untouched — only pyramiding into a held position gets smaller.
+      const equity = equityLamports(state, marks);
+      if (equity > peakEquityLamports) peakEquityLamports = equity;
+      const drawdownBps =
+        peakEquityLamports > 0n
+          ? Number(((peakEquityLamports - equity) * BPS) / peakEquityLamports)
+          : 0;
+      const factor = sizeFactor(drawdownBps);
+      if (factor < 1) brakeBatches++;
+
       // --- 1. Exits, held mints in sorted order (deterministic). ---
       for (const mint of [...positions.keys()].sort()) {
         if (orders.length >= cap) break;
@@ -565,9 +629,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       // --- 2. Entries on coins that traded this batch, in event order. ---
       // A first buy is a small probe-sized commitment; one add follows only
       // into strength (signal still holds, price at or above the first
-      // buy's, position up) up to the stake cap. During a stop-streak
-      // cool-off this whole section is skipped: exits and probes continue,
-      // new risk does not.
+      // buy's, position up) up to the stake cap. The add size is multiplied
+      // by the drawdown-brake factor, so a book below its equity peak
+      // pyramids less on every position. During a stop-streak cool-off this
+      // whole section is skipped: exits and probes continue, new risk does
+      // not.
       const cooling = lastTime !== null && lastTime < coolUntil;
       let free = state.freeCashLamports();
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -597,7 +663,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             const value = positionValue(state, marks, mint, pos.token_amount);
             if (value < pos.cost_lamports) continue;
             const limit = buyLimit(state, mint);
-            let amount = BigInt(Math.floor(p.addSol * SOL));
+            let amount = BigInt(Math.floor(p.addSol * factor * SOL));
             const room = BigInt(Math.floor((p.stakeSol - h.investedSol) * SOL));
             if (amount > room) amount = room;
             if (amount > limit) amount = limit;
@@ -673,7 +739,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     onDone(state: BotState): void {
       const exits = [...exitCounts.entries()].sort().map(([k, v]) => `${k}=${v}`).join(' ');
       console.error(
-        `[clean-line] done: batches=${state.seq + 1} fills=${myFills} coins=${myCoins.size} cash=${state.cash} open=${state.positions.size} stopStreak=${stopStreak} exits: ${exits}`,
+        `[clean-line] done: batches=${state.seq + 1} fills=${myFills} coins=${myCoins.size} cash=${state.cash} open=${state.positions.size} stopStreak=${stopStreak} brakeBatches=${brakeBatches} exits: ${exits}`,
       );
     },
   };
